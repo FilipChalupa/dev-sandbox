@@ -21,6 +21,7 @@ export async function account(claudeDir: string) {
 
 type Session = {
 	url: string
+	raw: string
 	output: string
 	done: boolean
 	error: string
@@ -30,7 +31,34 @@ type Session = {
 
 const sessions = new Map<string, Session>()
 
-const stripAnsi = (s: string) => s.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').replace(/\x1b\][^\x07]*\x07/g, '').replace(/\r/g, '')
+const stripAnsi = (s: string) =>
+	s
+		.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+		.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '')
+		.replace(/\r/g, '')
+
+// The OAuth link from the raw CLI output, or '' until a whole one is there.
+// The CLI marks it as a terminal hyperlink (OSC 8), whose target is the link
+// in one piece. Without that, the printed text is read: a long link may be
+// wrapped, so a following line is joined only while it carries on the link
+// (no spaces in it), never the prompt printed under it ("Paste code here").
+export function loginUrl(raw: string) {
+	const osc = raw.match(/\x1b\]8;[^;\x07\x1b]*;(https:\/\/[^\x07\x1b]*oauth[^\x07\x1b]*)(?:\x07|\x1b\\)/)
+	if (osc) return osc[1]
+	const lines = stripAnsi(raw).split('\n')
+	const i = lines.findIndex((l) => /https:\/\/\S*oauth/.test(l))
+	if (i < 0 || i === lines.length - 1) return ''
+	let url = lines[i].slice(lines[i].search(/https:\/\//)).trim()
+	if (/\s/.test(url)) return url.split(/\s/)[0]
+	for (let j = i + 1; j < lines.length; j++) {
+		const next = lines[j].trim()
+		if (!next || !/^[A-Za-z0-9\-._~%!$&'()*+,;=:@/?#[\]]+$/.test(next)) break
+		// The last line is still being printed: wait to see where it goes.
+		if (j === lines.length - 1) return ''
+		url += next
+	}
+	return url
+}
 
 export function status(name: string) {
 	const s = sessions.get(name)
@@ -50,7 +78,7 @@ export async function start(name: string) {
 	const old = sessions.get(name)
 	if (old && !old.done && Date.now() - old.startedAt < 10 * 60_000) return status(name)
 	old?.stream?.stream.end()
-	const s: Session = { url: '', output: '', done: false, error: '', startedAt: Date.now() }
+	const s: Session = { url: '', raw: '', output: '', done: false, error: '', startedAt: Date.now() }
 	sessions.set(name, s)
 	try {
 		s.stream = await exec(name, ['claude', 'auth', 'login', '--claudeai'], 120, 40)
@@ -60,13 +88,10 @@ export async function start(name: string) {
 		return status(name)
 	}
 	s.stream.stream.on('data', (chunk: Buffer) => {
-		s.output += stripAnsi(chunk.toString('utf8'))
-		if (!s.url) {
-			// The link is long and may be wrapped by the terminal: join lines first.
-			const flat = s.output.replace(/\n/g, '')
-			const m = flat.match(/https:\/\/[^\s"'<>]*oauth[^\s"'<>]*/)
-			if (m) s.url = m[0]
-		}
+		// Escape sequences may be split between chunks: strip the whole output.
+		s.raw += chunk.toString('utf8')
+		s.output = stripAnsi(s.raw)
+		if (!s.url) s.url = loginUrl(s.raw)
 	})
 	s.stream.stream.on('end', () => {
 		s.done = true
